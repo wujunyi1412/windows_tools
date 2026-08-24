@@ -33,8 +33,11 @@ HWND g_hListView = nullptr;
 HWND g_hBtnScan = nullptr;
 HWND g_hBtnCancel = nullptr;
 HWND g_hBtnBrowse = nullptr;
+HWND g_hBtnCopy = nullptr;
 HWND g_hProgress = nullptr;
 HWND g_hStatus = nullptr;
+
+WNDPROC g_origListViewProc = nullptr;
 
 std::vector<FileInfo> g_files;
 std::mutex g_mutex;
@@ -173,6 +176,43 @@ void BrowseFolder() {
     }
 }
 
+// 复制选中文件的路径到剪贴板
+void CopySelectedPath() {
+    int sel = ListView_GetNextItem(g_hListView, -1, LVNI_SELECTED);
+    if (sel == -1) return;
+
+    LVITEMW lvi = {};
+    wchar_t buf[MAX_PATH];
+    lvi.iSubItem = 2;
+    lvi.pszText = buf;
+    lvi.cchTextMax = MAX_PATH;
+    SendMessageW(g_hListView, LVM_GETITEMTEXT, sel, (LPARAM)&lvi);
+
+    if (OpenClipboard(g_hWnd)) {
+        EmptyClipboard();
+        size_t len = wcslen(buf) + 1;
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, len * sizeof(wchar_t));
+        if (hMem) {
+            wchar_t* pMem = (wchar_t*)GlobalLock(hMem);
+            if (pMem) {
+                wcscpy_s(pMem, len, buf);
+                GlobalUnlock(hMem);
+            }
+            SetClipboardData(CF_UNICODETEXT, hMem);
+        }
+        CloseClipboard();
+    }
+}
+
+// ListView 子类化过程，拦截 Ctrl+C
+LRESULT CALLBACK ListViewSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_KEYDOWN && wParam == 'C' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        CopySelectedPath();
+        return 0;
+    }
+    return CallWindowProcW(g_origListViewProc, hWnd, msg, wParam, lParam);
+}
+
 // 开始扫描
 void StartScan() {
     if (g_scanning) return;
@@ -270,6 +310,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         lvc.fmt = LVCFMT_LEFT;
         ListView_InsertColumn(g_hListView, 2, &lvc);
 
+        // 子类化 ListView 以拦截 Ctrl+C
+        g_origListViewProc = (WNDPROC)SetWindowLongPtrW(g_hListView, GWLP_WNDPROC,
+            (LONG_PTR)ListViewSubclassProc);
+
+        // 创建"复制路径"按钮
+        g_hBtnCopy = CreateWindowW(L"BUTTON", L"复制路径", WS_CHILD | WS_VISIBLE,
+            460, 460, 90, 28, hWnd, (HMENU)IDC_BTN_COPY, hInst, nullptr);
+
         // 设置字体
         HFONT hFont = CreateFontW(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -287,10 +335,13 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         SetWindowPos(g_hBtnBrowse, nullptr, width - 90, 10, 75, 26, SWP_NOZORDER);
         SetWindowPos(g_hProgress, nullptr, 0, 0, width - 350, 22, SWP_NOMOVE | SWP_NOZORDER);
         SetWindowPos(g_hStatus, nullptr, 0, 0, width - 25, 20, SWP_NOMOVE | SWP_NOZORDER);
-        SetWindowPos(g_hListView, nullptr, 10, 105, width - 25, height - 120, SWP_NOZORDER);
+        SetWindowPos(g_hListView, nullptr, 10, 105, width - 25, height - 165, SWP_NOZORDER);
 
         // 调整列宽
         ListView_SetColumnWidth(g_hListView, 2, width - 185);
+
+        // 调整"复制路径"按钮位置
+        SetWindowPos(g_hBtnCopy, nullptr, width - 115, height - 55, 90, 28, SWP_NOZORDER);
         return 0;
     }
 
@@ -305,6 +356,38 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case IDC_BTN_CANCEL:
             g_cancel = true;
             break;
+        case IDC_BTN_COPY:
+        case IDM_COPY_PATH:
+            CopySelectedPath();
+            break;
+        }
+        return 0;
+    }
+
+    case WM_CONTEXTMENU: {
+        if ((HWND)wParam == g_hListView) {
+            POINT pt = {LOWORD(lParam), HIWORD(lParam)};
+            // 先选中右键点击位置的项目
+            LVHITTESTINFO ht = {};
+            ht.pt = pt;
+            ScreenToClient(g_hListView, &ht.pt);
+            int hitItem = ListView_HitTest(g_hListView, &ht);
+            if (hitItem != -1) {
+                ListView_SetItemState(g_hListView, hitItem, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                HMENU hMenu = CreatePopupMenu();
+                AppendMenuW(hMenu, MF_STRING, IDM_COPY_PATH, L"复制路径");
+                TrackPopupMenu(hMenu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hWnd, nullptr);
+                DestroyMenu(hMenu);
+            }
+        }
+        return 0;
+    }
+
+    case WM_NOTIFY: {
+        NMHDR* nmhdr = (NMHDR*)lParam;
+        if (nmhdr->idFrom == IDC_LIST_FILES && nmhdr->code == NM_DBLCLK) {
+            CopySelectedPath();
+            return 0;
         }
         return 0;
     }
@@ -363,7 +446,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     RegisterClassW(&wc);
 
     g_hWnd = CreateWindowW(L"DiskScannerWindow", L"磁盘空间扫描器",
-        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 580, 500,
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 580, 530,
         nullptr, nullptr, hInstance, nullptr);
 
     if (!g_hWnd) return 1;

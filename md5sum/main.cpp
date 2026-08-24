@@ -19,9 +19,88 @@
 #define IDC_STATUS_TEXT   1005
 #define IDC_CLEAR_BTN     1006
 #define IDC_RECORD_LIST   1007
+#define IDM_COPY_PATH     2001
 
 HINSTANCE g_hInst;
 HWND g_hFileEdit, g_hMd5Edit, g_hStatusText, g_hCalcBtn, g_hClearBtn, g_hRecordList;
+HBRUSH g_hMd5BkBrush = nullptr;
+WNDPROC g_pfnOldListBoxProc = nullptr;
+
+// 复制选中记录到剪贴板
+void CopySelectedRecord() {
+    LRESULT idx = SendMessageW(g_hRecordList, LB_GETCURSEL, 0, 0);
+    if (idx == LB_ERR) return;
+
+    LRESULT len = SendMessageW(g_hRecordList, LB_GETTEXTLEN, idx, 0);
+    if (len <= 0) return;
+
+    std::vector<WCHAR> buf(len + 1);
+    SendMessageW(g_hRecordList, LB_GETTEXT, idx, (LPARAM)buf.data());
+
+    if (OpenClipboard(GetParent(g_hRecordList))) {
+        EmptyClipboard();
+        size_t size = (wcslen(buf.data()) + 1) * sizeof(WCHAR);
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, size);
+        if (hMem) {
+            memcpy(GlobalLock(hMem), buf.data(), size);
+            GlobalUnlock(hMem);
+            SetClipboardData(CF_UNICODETEXT, hMem);
+        }
+        CloseClipboard();
+    }
+}
+
+// ListBox 子类化窗口过程（处理 Ctrl+C）
+LRESULT CALLBACK ListBoxProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_CHAR) {
+        if (wParam == 3) {  // Ctrl+C
+            CopySelectedRecord();
+            return 0;
+        }
+    }
+    if (msg == WM_KEYDOWN) {
+        if (wParam == VK_RETURN) {
+            // 回车也复制
+            CopySelectedRecord();
+            return 0;
+        }
+    }
+    if (msg == WM_RBUTTONUP) {
+        // 右键选中该项并显示菜单
+        POINT pt;
+        pt.x = LOWORD(lParam);
+        pt.y = HIWORD(lParam);
+        if (pt.x == -1 && pt.y == -1) {
+            // 键盘触发的上下文菜单
+            LRESULT idx = SendMessageW(hWnd, LB_GETCURSEL, 0, 0);
+            if (idx != LB_ERR) {
+                RECT rc;
+                SendMessageW(hWnd, LB_GETITEMRECT, idx, (LPARAM)&rc);
+                pt.x = rc.left + (rc.right - rc.left) / 2;
+                pt.y = rc.top + (rc.bottom - rc.top) / 2;
+                ClientToScreen(hWnd, &pt);
+            } else {
+                pt.x = pt.y = 0;
+                ClientToScreen(hWnd, &pt);
+            }
+        } else {
+            ClientToScreen(hWnd, &pt);
+            // 右键时选中该项
+            POINT clientPt = { LOWORD(lParam), HIWORD(lParam) };
+            LRESULT itemIdx = SendMessageW(hWnd, LB_ITEMFROMPOINT, 0, MAKELPARAM(clientPt.x, clientPt.y));
+            if (HIWORD(itemIdx) == 0) {  // 点在有效项上
+                SendMessageW(hWnd, LB_SETCURSEL, LOWORD(itemIdx), 0);
+            }
+        }
+
+        HMENU hMenu = CreatePopupMenu();
+        AppendMenuW(hMenu, MF_STRING, IDM_COPY_PATH, L"复制");
+        TrackPopupMenu(hMenu, TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, GetParent(hWnd), nullptr);
+        DestroyMenu(hMenu);
+        return 0;
+    }
+    return CallWindowProcW(g_pfnOldListBoxProc, hWnd, msg, wParam, lParam);
+}
 
 // 计算文件的 MD5 哈希值
 std::string CalculateFileMD5(const std::wstring& filePath) {
@@ -162,9 +241,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             WS_CHILD | WS_VISIBLE,
             15, 18, 65, 22, hWnd, nullptr, hInst, nullptr);
 
-        // 文件路径输入框
+        // 文件路径输入框（只读，可选中复制）
         g_hFileEdit = CreateWindowW(L"EDIT", L"",
-            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_READONLY,
             85, 15, 480, 24, hWnd, (HMENU)IDC_FILE_EDIT, hInst, nullptr);
 
         // 浏览按钮
@@ -203,6 +282,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
             15, 186, 640, 260, hWnd, (HMENU)IDC_RECORD_LIST, hInst, nullptr);
 
+        // 子类化 ListBox 以支持 Ctrl+C 复制和右键菜单
+        g_pfnOldListBoxProc = (WNDPROC)SetWindowLongPtrW(g_hRecordList, GWLP_WNDPROC, (LONG_PTR)ListBoxProc);
+
         // 状态栏
         g_hStatusText = CreateWindowW(L"STATIC", L"请选择一个文件，然后点击 [计算 MD5] 按钮",
             WS_CHILD | WS_VISIBLE | SS_LEFT,
@@ -219,6 +301,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
             DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Consolas");
         SendMessageW(g_hRecordList, WM_SETFONT, (WPARAM)hListFont, TRUE);
+
+        // 创建 MD5 编辑框背景画刷
+        g_hMd5BkBrush = CreateSolidBrush(RGB(240, 240, 245));
 
         break;
     }
@@ -261,6 +346,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case IDC_CLEAR_BTN:
             ClearRecords();
             break;
+        case IDM_COPY_PATH:
+            CopySelectedRecord();
+            break;
         }
         break;
     }
@@ -270,12 +358,19 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         HWND hStatic = (HWND)lParam;
         if (hStatic == g_hMd5Edit) {
             SetBkColor(hdc, RGB(240, 240, 245));
-            return (LRESULT)CreateSolidBrush(RGB(240, 240, 245));
+            return (LRESULT)g_hMd5BkBrush;
         }
         break;
     }
 
     case WM_DESTROY:
+        if (g_pfnOldListBoxProc) {
+            SetWindowLongPtrW(g_hRecordList, GWLP_WNDPROC, (LONG_PTR)g_pfnOldListBoxProc);
+        }
+        if (g_hMd5BkBrush) {
+            DeleteObject(g_hMd5BkBrush);
+            g_hMd5BkBrush = nullptr;
+        }
         PostQuitMessage(0);
         break;
 

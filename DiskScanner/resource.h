@@ -12,3 +12,5 @@
 #define IDC_STATIC_STATUS       1008
 #define IDC_PROGRESS            1009
 #define IDC_BTN_CANCEL          1010
+#define IDC_BTN_COPY            1011
+#define IDM_COPY_PATH           2001
